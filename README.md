@@ -43,7 +43,7 @@ and admin account automatically on first boot.
 Set `SUITECRM_SILENT_INSTALL=true` (in `compose.yml` or via `docker run -e`) together
 with the following variables.
 
-> All `SUITECRM_INSTALL_*` variables are **only read once**, the first time the
+> All `SUITECRM_INSTALL_*` variables **described in this section** are **only read once**, the first time the
 > container starts against an empty `app_data` volume (i.e. no `config.php` yet) with
 > `SUITECRM_SILENT_INSTALL=true`. They are ignored on every subsequent start, including
 > restarts of an already-installed instance — changing them afterwards has no effect
@@ -122,6 +122,53 @@ so it is tracked in `upgrade_history` and visible in `Admin > Module Loader` /
 ```bash
 docker compose -f compose.yml -f compose.it.yml up -d
 ```
+
+## Development: auto-install modules from a folder
+
+For local development you can drop one or more SuiteCRM module packages (`.zip`) into a
+host folder and have them installed automatically through Module Loader, without
+clicking through `Admin > Module Loader` after every fresh volume.
+
+This is **development-only** and opt-in: it is enabled only when
+`SUITECRM_INSTALL_MODULES_DIR` points to a directory inside the container.
+`compose.dev.yml` is a ready-made override that bind-mounts
+`${SUITECRM_MODULES_DIR:-./modules}` read-only at `/usr/src/modules`:
+
+```bash
+mkdir -p modules
+cp MyModule-1.0.zip modules/
+docker compose -f compose.yml -f compose.dev.yml up -d
+# with the Italian locale example:
+# docker compose -f compose.yml -f compose.it.yml -f compose.dev.yml up -d
+```
+
+Every `*.zip` in the folder is processed in alphabetical order by filename (byte
+order, independent of creation order) once SuiteCRM is installed (`config.php` exists).
+If the variable is unset, or the folder does not exist or contains no `*.zip`, the
+feature is silently ignored and startup continues normally. The install uses the same
+`PackageManager` / `ModuleInstaller` API as the bundled `it_IT` language pack, so
+packages are tracked in `upgrade_history` and show up under
+`Admin > Upgrade History` / `Admin > Module Loader`.
+`Quick RepairAndClear` runs once after at least one module was installed.
+
+Behaviour and limitations:
+
+- Idempotent: a package is skipped when an `upgrade_history` row with the same
+  `installdefs['id']` + `manifest['version']` already exists. Bump `manifest['version']`
+  to upgrade an already-installed module.
+- `SUITECRM_INSTALL_MODULES_DIR` is read on every start (not only on the first boot), so
+  adding a zip and restarting the container installs it. Unlike the other
+  `SUITECRM_INSTALL_*` variables, this one does not require
+  `SUITECRM_SILENT_INSTALL=true`; it only requires an installed instance.
+- Only `module`, `theme` and `langpack` package types are accepted. Packages whose
+  `acceptable_sugar_versions` / `acceptable_suitecrm_versions` do not match the running
+  SuiteCRM are skipped with a warning.
+- `manifest.php` must be at the root of the zip (the same requirement as
+  `Admin > Module Loader`); packages wrapped in a top-level folder are rejected.
+- The source folder is mounted read-only: zips are staged under `upload/upgrades/`
+  inside the `app_data` volume.
+- Changing the contents of a zip without bumping its manifest version will not
+  reinstall it; bump the version or recreate the `app_data` volume.
 
 ## Build without Compose
 

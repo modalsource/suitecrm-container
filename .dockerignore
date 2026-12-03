@@ -2,3 +2,5 @@
 .gitignore
 README.md
 compose.yml
+compose.dev.yml
+modules

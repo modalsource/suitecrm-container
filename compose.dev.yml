@@ -1,0 +1,22 @@
+name: suitecrm
+
+# Development-only override: auto-install SuiteCRM modules from a host folder.
+#
+# Combine it with the base compose.yml, and optionally compose.it.yml:
+#
+#   mkdir -p modules
+#   cp MyModule-1.0.zip modules/
+#   docker compose -f compose.yml -f compose.dev.yml up -d
+#   docker compose -f compose.yml -f compose.it.yml -f compose.dev.yml up -d
+#
+# Every *.zip in ${SUITECRM_MODULES_DIR:-./modules} is bind-mounted read-only at
+# /usr/src/modules and installed through Module Loader once SuiteCRM is ready.
+# The install is idempotent: a module whose id+version is already in
+# upgrade_history is skipped, so restarting the container does not reinstall it.
+# Set SUITECRM_MODULES_DIR to use another host folder. See README > Development.
+services:
+  app:
+    environment:
+      SUITECRM_INSTALL_MODULES_DIR: /usr/src/modules
+    volumes:
+      - "${SUITECRM_MODULES_DIR:-./modules}:/usr/src/modules:ro"

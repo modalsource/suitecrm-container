@@ -532,4 +532,266 @@ PHP
     fi
 fi
 
+# ---- Development: auto-install modules from a folder ----
+# Optional and development-only: every *.zip found in SUITECRM_INSTALL_MODULES_DIR
+# is installed through Module Loader (the same API used by Admin > Module Loader),
+# exactly like the it_IT pack above. Idempotent: a zip whose id+version is already
+# in upgrade_history is skipped, so restarting the container does not reinstall it.
+# Installing a newer version of the same module (same installdefs['id'], bumped
+# manifest version) upgrades it. Unset/empty disables the feature.
+MODULES_DIR="${SUITECRM_INSTALL_MODULES_DIR:-}"
+if [ -n "$MODULES_DIR" ] && [ -d "$MODULES_DIR" ] && [ -f /var/www/html/config.php ]; then
+    # Explicit order: sort the zip filenames (byte order) instead of relying on
+    # shell glob order. Unset, non-existent or empty folders are silently skipped.
+    module_list=$(mktemp)
+    find "$MODULES_DIR" -maxdepth 1 -type f -name '*.zip' -print | LC_ALL=C sort > "$module_list"
+    if [ -s "$module_list" ]; then
+        echo "Module auto-install enabled: ${MODULES_DIR}"
+        # Wait for DB (same policy as the it_IT block above).
+        attempt=0
+        until php -r "exit(@fsockopen('${SUITECRM_INSTALL_DB_HOST}', ${SUITECRM_INSTALL_DB_PORT}) ? 0 : 1);" 2>/dev/null; do
+            attempt=$((attempt + 1))
+            if [ "$attempt" -ge 15 ]; then
+                echo "WARNING: DB not reachable, skipping module auto-install." >&2
+                break
+            fi
+            sleep 2
+        done
+        # Only proceed if DB is reachable.
+        if php -r "exit(@fsockopen('${SUITECRM_INSTALL_DB_HOST}', ${SUITECRM_INSTALL_DB_PORT}) ? 0 : 1);" 2>/dev/null; then
+            cat > /tmp/install_module.php <<'PHP'
+<?php
+define('sugarEntry', true);
+chdir('/var/www/html');
+require_once 'include/entryPoint.php';
+require_once 'ModuleInstall/PackageManager/PackageManager.php';
+require_once 'modules/Administration/UpgradeHistory.php';
+
+// CLI context has no authenticated user: entryPoint creates an empty $current_user
+// and Module Loader steps require is_admin(). Impersonate the system admin, exactly
+// like the it_IT installer above.
+global $current_user, $sugar_config, $db, $suitecrm_version, $sugar_version;
+if (empty($current_user) || !is_admin($current_user)) {
+    $admin = BeanFactory::getBean('Users', '1');
+    if (empty($admin->id)) {
+        $admin = BeanFactory::newBean('Users');
+        $admin->retrieve_by_string_fields(['user_name' => 'admin']);
+    }
+    if (!empty($admin->id)) {
+        $GLOBALS['current_user'] = $admin;
+        $current_user = $admin;
+        echo "Impersonating admin user '{$admin->user_name}' ({$admin->id}) for Module Loader install\n";
+    } else {
+        echo "WARNING: admin user not found, forcing is_admin flag\n";
+        $current_user->is_admin = 1;
+        $GLOBALS['current_user'] = $current_user;
+    }
+}
+
+$arg = $argv[1] ?? '';
+if ($arg === '--repair') {
+    echo "Running Quick RepairAndClear after module installation...\n";
+    require_once 'modules/Administration/QuickRepairAndRebuild.php';
+    $repair = new RepairAndClear();
+    $repair->repairAndClearAll(array('clearAll'), array('All'), true, false);
+    echo "Quick RepairAndClear completed.\n";
+    exit(0);
+}
+
+$zipSrc = $arg === '' ? '' : realpath($arg);
+if ($zipSrc === '' || !is_file($zipSrc)) {
+    echo "ERROR: module zip not found: {$arg}\n";
+    exit(1);
+}
+$zipName = basename($zipSrc);
+echo "Checking module {$zipName}...\n";
+
+// Read manifest.php from the zip root (standard SuiteCRM package layout; zips
+// with a top-level folder are not supported by Module Loader either).
+$manifest = array();
+$installdefs = array();
+$za = new ZipArchive();
+if ($za->open($zipSrc) !== true) {
+    echo "ERROR: cannot open {$zipName}\n";
+    exit(1);
+}
+$manifestPhp = $za->getFromName('manifest.php');
+$za->close();
+if ($manifestPhp === false) {
+    echo "ERROR: {$zipName} has no manifest.php at its root, skipping\n";
+    exit(1);
+}
+$tmpManifest = tempnam(sys_get_temp_dir(), 'scrm-manifest-');
+file_put_contents($tmpManifest, $manifestPhp);
+include $tmpManifest;
+unlink($tmpManifest);
+
+$idName  = $installdefs['id'] ?? '';
+$version = $manifest['version'] ?? '';
+$type    = $manifest['type'] ?? '';
+if ($idName === '' || $version === '') {
+    echo "ERROR: {$zipName} manifest.php must define installdefs['id'] and manifest['version']\n";
+    exit(1);
+}
+if (!in_array($type, array('module', 'theme', 'langpack'), true)) {
+    echo "Skipping {$zipName}: package type '{$type}' is not installable via Module Loader\n";
+    exit(0);
+}
+
+// Replicate PackageManager::validateManifestVersion() so an incompatible package
+// is skipped with a message instead of exit()-ing the whole installer.
+function scrm_module_version_matches($versions, $current)
+{
+    if (empty($versions)) {
+        return true;
+    }
+    $matchesEmpty = true;
+    if (isset($versions['exact_matches'])) {
+        $matchesEmpty = false;
+        foreach ($versions['exact_matches'] as $match) {
+            if ($match == $current) {
+                return true;
+            }
+        }
+    }
+    if (isset($versions['regex_matches'])) {
+        $matchesEmpty = false;
+        foreach ($versions['regex_matches'] as $match) {
+            if (preg_match("/{$match}/", (string) $current)) {
+                return true;
+            }
+        }
+    }
+    return $matchesEmpty;
+}
+if (!scrm_module_version_matches($manifest['acceptable_sugar_versions'] ?? '', (string) $sugar_version) ||
+    !scrm_module_version_matches($manifest['acceptable_suitecrm_versions'] ?? '', (string) $suitecrm_version)) {
+    echo "Skipping {$zipName}: incompatible with SuiteCRM {$suitecrm_version}\n";
+    exit(0);
+}
+
+// Idempotency: same id + version already installed -> nothing to do.
+$installedSql = "SELECT id FROM upgrade_history"
+    . " WHERE id_name = " . $db->quoted($idName)
+    . " AND type = " . $db->quoted($type)
+    . " AND version = " . $db->quoted($version)
+    . " LIMIT 1";
+$installed = $db->query($installedSql);
+if ($installed && $db->fetchByAssoc($installed)) {
+    echo "{$zipName} already installed (id={$idName}, version={$version}), skipping.\n";
+    exit(0);
+}
+echo "Installing {$zipName} (id={$idName}, version={$version}, type={$type})...\n";
+
+$pm = new PackageManager();
+
+// Ensure upload dir exists and is writable.
+$uploadDir = empty($sugar_config['upload_dir']) ? 'upload' : rtrim($sugar_config['upload_dir'], '/\\');
+$typeDir = $uploadDir . '/upgrades/' . $type;
+if (!is_dir($typeDir)) {
+    mkdir_recursive($typeDir, true);
+}
+
+// Stage via performSetup (validates manifest, copies zip + -manifest.php).
+$pm->performSetup($zipSrc, 'module', false);
+
+$targetFile = $typeDir . '/' . $zipName;
+if (!file_exists($targetFile)) {
+    echo "performSetup did not create {$targetFile}, copying manually\n";
+    @copy($zipSrc, $targetFile);
+    $tmp = $pm->extractManifest($zipSrc, $uploadDir . '/upgrades/temp');
+    if ($tmp && file_exists($tmp)) {
+        @copy($tmp, preg_replace('/\.zip$/', '-manifest.php', $targetFile));
+    }
+}
+if (!file_exists($targetFile)) {
+    echo "ERROR: target file {$targetFile} missing, aborting {$zipName}\n";
+    exit(1);
+}
+
+// Patch manifest if image_dir points to a non-existent images folder (same
+// workaround as the it_IT pack, whose manifest references an images dir it lacks).
+$targetManifest = preg_replace('/\.zip$/', '-manifest.php', $targetFile);
+if (class_exists('ZipArchive') && file_exists($targetFile)) {
+    $za = new ZipArchive();
+    if ($za->open($targetFile) === true) {
+        $hasImages = false;
+        for ($i = 0; $i < $za->numFiles; $i++) {
+            $name = $za->getNameIndex($i);
+            if (strpos($name, 'images/') === 0 || $name === 'images') {
+                $hasImages = true;
+                break;
+            }
+        }
+        if (!$hasImages) {
+            $manifestContent = $za->getFromName('manifest.php');
+            if ($manifestContent !== false && (strpos($manifestContent, "'image_dir'") !== false || strpos($manifestContent, '"image_dir"') !== false)) {
+                echo "Patching manifest inside zip: removing image_dir (no images in package)\n";
+                $patched = preg_replace("/\s*['\"]image_dir['\"]\s*=>\s*['\"][^'\"]*['\"],?\s*\n/", "\n", $manifestContent);
+                $za->deleteName('manifest.php');
+                $za->addFromString('manifest.php', $patched);
+                if (file_exists($targetManifest)) {
+                    $ext = file_get_contents($targetManifest);
+                    $extPatched = preg_replace("/\s*['\"]image_dir['\"]\s*=>\s*['\"][^'\"]*['\"],?\s*\n/", "\n", $ext);
+                    file_put_contents($targetManifest, $extPatched);
+                }
+            }
+            if ($za->getFromName('images/') === false) {
+                echo "Adding empty images dir to zip to satisfy install_images\n";
+                $za->addEmptyDir('images');
+            }
+        }
+        $za->close();
+        @chmod($targetFile, 0644);
+    }
+}
+
+// ModuleInstaller::install_copy expects $_REQUEST['install_file'] for the restore point.
+$_REQUEST['install_file'] = str_replace('\\', '/', $targetFile);
+echo "Running performInstall on {$targetFile}...\n";
+$pm->performInstall($targetFile, true);
+
+$check = $db->query($installedSql);
+if (!$check || !$db->fetchByAssoc($check)) {
+    echo "ERROR: {$zipName} install did not create an upgrade_history entry\n";
+    exit(1);
+}
+echo "{$zipName} installed successfully.\n";
+// Exit code 10 tells the entrypoint that a module was installed, so it can run
+// Quick RepairAndClear once after the whole folder has been processed.
+exit(10);
+PHP
+            modules_installed=0
+            modules_failed=0
+            while IFS= read -r module_zip; do
+                [ -f "$module_zip" ] || continue
+                rc=0
+                run_as_app "php /tmp/install_module.php '$module_zip'" || rc=$?
+                case "$rc" in
+                    10) modules_installed=1 ;;
+                    0) ;;
+                    *) modules_failed=1 ;;
+                esac
+            done < "$module_list"
+            if [ "$modules_installed" = "1" ]; then
+                run_as_app "php /tmp/install_module.php --repair" || echo "WARNING: Quick RepairAndClear failed" >&2
+                # fix ownership after install (PackageManager creates files as www-data)
+                if is_root; then
+                    chown -R www-data:www-data /var/www/html/upload 2>/dev/null || true
+                    chown -R www-data:www-data /var/www/html/cache 2>/dev/null || true
+                    chown www-data:www-data /var/www/html/config.php 2>/dev/null || true
+                    chown www-data:www-data /var/www/html/config_override.php 2>/dev/null || true
+                fi
+            fi
+            rm -f /tmp/install_module.php
+            if [ "$modules_failed" = "1" ]; then
+                echo "WARNING: one or more modules failed to install, check the log above and suitecrm.log" >&2
+            fi
+        else
+            echo "Skipping module auto-install: DB unreachable."
+        fi
+    fi
+    rm -f "$module_list"
+fi
+
 exec "$@"

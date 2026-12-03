@@ -1,0 +1,2 @@
+# Module packages used by compose.dev.yml are local development artifacts.
+*.zip
