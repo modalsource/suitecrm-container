@@ -135,6 +135,24 @@ jobs:
         with:
           fetch-depth: 0
 
+      - name: Resolve previous release tag
+        id: previous_tag
+        run: |
+          set -euo pipefail
+          # Nearest vX.Y.Z-rN tag reachable from the tagged commit's parent.
+          # Passing it explicitly avoids the semver resolver, which compares the
+          # "-rN" prerelease suffix lexicographically (r10 < r2) and can fall
+          # back to the base tag (e.g. v7.15.2 instead of v7.15.2-r10).
+          PREV="$(git describe --tags --abbrev=0 \
+              --match 'v[0-9]*.[0-9]*.[0-9]*-r*' \
+              "${GITHUB_SHA}^" 2>/dev/null || true)"
+          if [ -z "${PREV}" ]; then
+            PREV="$(git describe --tags --abbrev=0 \
+                "${GITHUB_SHA}^" 2>/dev/null || true)"
+          fi
+          echo "Previous release tag: ${PREV:-<none>}"
+          echo "fromTag=${PREV}" >> "${GITHUB_OUTPUT}"
+
       - name: Build Changelog (commit + PR, EN)
         id: build_changelog
         uses: mikepenz/release-changelog-builder-action@v6
@@ -142,6 +160,8 @@ jobs:
           configuration: .github/changelog-builder.json
           # HYBRID = PRs + direct commits (needed for push diretti su main senza PR)
           mode: HYBRID
+          fromTag: ${{ steps.previous_tag.outputs.fromTag }}
+          toTag: ${{ github.ref_name }}
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
 
