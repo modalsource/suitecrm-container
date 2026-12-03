@@ -17,7 +17,8 @@ FROM php:8.4.28-fpm-alpine3.24
 ARG SUITECRM_VERSION
 
 # Runtime system dependencies (Alpine)
-# unzip serve all'estrazione in docker-entrypoint.sh
+# unzip serve all'estrazione in docker-entrypoint.sh; zip/git sono disponibili
+# come comandi nel container (es. per patch manuali o integrazioni git).
 #
 # Alpine backports security fixes (e.g. curl, expat) without changing the pinned
 # base image. CI passes a unique value on every build so this layer is never
@@ -31,6 +32,8 @@ RUN echo "apk upgrade cache-bust: ${APK_UPGRADE_CACHE_BUST}" \
         apache2-utils \
         curl \
         unzip \
+        zip \
+        git \
         freetype \
         libjpeg-turbo \
         libpng \
