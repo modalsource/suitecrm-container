@@ -34,6 +34,7 @@ RUN echo "apk upgrade cache-bust: ${APK_UPGRADE_CACHE_BUST}" \
         unzip \
         zip \
         git \
+        bash \
         freetype \
         libjpeg-turbo \
         libpng \
